@@ -1,5 +1,5 @@
 [Unit]
-Description=AI-Cane V2.5 BLE and sensors
+Description=AI-Cane V2 BLE and sensors
 Wants=bluetooth.service
 After=bluetooth.service
 ConditionPathExists=/etc/aicane-v25/phone

@@ -1,4 +1,4 @@
-"""AI-Cane v2.5 SOS Read + Notify. Install alongside ble/server.py."""
+"""AI-Cane V2 SOS Read + Notify. Install alongside ble/server.py."""
 import time
 import server
 from server import dbus, CHAR, SERVICE, Denied
