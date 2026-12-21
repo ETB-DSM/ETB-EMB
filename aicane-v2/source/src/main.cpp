@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string(argv[1]) == "--config") config = argv[2];
         else if (argc != 1) { std::fprintf(stderr, "usage: aicane [--config FILE]\n"); return 2; }
         cfg::load(config);
-        LOG_INFO("AI-Cane Raspberry Pi v2.5 started");
+        LOG_INFO("AI-Cane Raspberry Pi V2 started");
         int channel=-1;
         if (const auto* value=std::getenv("AICANE_BLE_FD")) {
             channel=std::stoi(value);
