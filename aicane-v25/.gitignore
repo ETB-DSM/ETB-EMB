@@ -1,0 +1,11 @@
+/config.json
+/lib/
+/native-lib/
+/models/
+/.build.*/
+/aicane
+/hwtest
+/selftest
+/runtime_test
+/pin
+/phone

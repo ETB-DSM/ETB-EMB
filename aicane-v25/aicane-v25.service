@@ -1,0 +1,28 @@
+[Unit]
+Description=AI-Cane V2.5 BLE and sensors
+Wants=bluetooth.service
+After=bluetooth.service
+ConditionPathExists=/etc/aicane-v25/phone
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/aicane-v25/pin
+
+[Service]
+Type=simple
+User=elpis
+SupplementaryGroups=dialout video gpio i2c
+WorkingDirectory=/home/elpis/aicane-v25
+LoadCredential=phone:/etc/aicane-v25/phone
+LoadCredential=pin:/etc/aicane-v25/pin
+ExecStart=/home/elpis/aicane-v25/run.sh --paired
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

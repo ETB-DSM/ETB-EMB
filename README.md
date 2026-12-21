@@ -1,5 +1,9 @@
 # AI-Cane Embedded
 
+**Raspberry Pi 3 B+** 버전은 [AI-Cane v2.5](aicane-v25/README.md)에서 확인하세요. C++ 센서 처리, 듀얼 진동, Android BLE 연동과 자동 실행 설정을 포함합니다.
+
+## Orange Pi 5 Plus (기존 버전)
+
 AI-Cane 임베디드 파트 코드 저장소이다.  
 Orange Pi 5 Plus에서 센서 데이터를 읽고, 장애물 판단과 진동 피드백을 수행한다.
 
