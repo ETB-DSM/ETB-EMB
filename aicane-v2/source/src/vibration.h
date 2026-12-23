@@ -54,6 +54,10 @@ public:
         playback_.cancel();
         try { set(0,true); } catch (const std::exception& e) { LOG_ERROR("motor OFF failed: %s", e.what()); }
     }
+    bool blocks_direction() const {
+        const auto p=playback_.active();
+        return p && pattern_priority(*p)>=10;
+    }
     bool busy() const { return playback_.active().has_value(); }
 private:
     void set(unsigned bits, bool force=false) {

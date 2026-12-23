@@ -17,6 +17,22 @@ static bool close_to(double a, double b, double tolerance = 1e-6) {
 }
 
 static void lidar() {
+    RangeFilter r;
+    CHECK(r.update(500,0)==Risk::Unknown);
+    CHECK(r.update(500,1)==Risk::Unknown);
+    CHECK(r.update(500,2)==Risk::Safe);
+    CHECK(r.update(20,3)==Risk::Danger);
+    CHECK(r.update(500,4)==Risk::Danger);
+    CHECK(r.update(500,4)==Risk::Danger);
+    CHECK(r.update(500,5)==Risk::Danger);
+    CHECK(r.update(500,6)==Risk::Safe);
+    CHECK(r.update({},7)==Risk::Unknown);
+    FaultLatch fault;
+    CHECK(!fault.update(true,0,3));
+    CHECK(fault.update(true,3,3));
+    CHECK(!fault.update(true,4,3));
+    CHECK(!fault.update(false,5,3));
+    CHECK(fault.update(true,6,0));
     CHECK(decode_lidar({0x2C, 0x01, 0xF4, 0x01}).distance_cm == 300);
     CHECK(decode_lidar({0x2C, 0x01, 0xF4, 0x01}).valid());
     CHECK(!decode_lidar({0x2C, 0x01, 10, 0}).valid());        // weak signal
@@ -47,16 +63,25 @@ static void falls() {
     const ImuSample upright{0, 0, 1, 0, 0, 0, 0}, lying{1, 0, 0, 0, 0, 0, 0};
     const ImuSample free_fall{0, 0, 0, 0, 0, 0, 0}, impact{3, 0, 0, 0, 0, 0, 0};
 
-    FallDetector d;
+    FallDetector d, interrupted, spinning;
+    interrupted.update(free_fall,0);
+    CHECK(interrupted.update(impact,.6)==Fall::Normal);
+    spinning.update(free_fall,0);
+    spinning.update(impact,.1);
+    auto moving=lying;
+    moving.gx=60;
+    for(int n=2;n<32;++n) CHECK(spinning.update(moving,.1*n)!=Fall::Detected);
     CHECK(d.update(upright, 0) == Fall::Normal);
     CHECK(d.update(lying, 1.0) == Fall::Normal); // posture alone is not a drop event
     CHECK(d.update(lying, 2.0) == Fall::Normal);
     CHECK(d.update(free_fall, 3.0) == Fall::Suspected);
     CHECK(d.update(impact, 3.2) == Fall::Suspected);
     CHECK(d.update(lying, 3.3) == Fall::Suspected);
+    for(int i=1;i<=9;++i) CHECK(d.update(lying,3.3+i*.1)==Fall::Suspected);
     CHECK(d.update(lying, 4.4) == Fall::Detected);
     CHECK(d.update(lying, 4.5) == Fall::Normal); // event latched: no duplicate SOS
     CHECK(d.update(upright, 5.0) == Fall::Normal);
+    for(int i=1;i<=9;++i) CHECK(d.update(upright,5+i*.1)==Fall::Normal);
     CHECK(d.update(upright, 6.1) == Fall::Normal);
     CHECK(d.update(free_fall, 7.0) == Fall::Suspected);
     d.reset(); // a missing sample interrupts the sequence

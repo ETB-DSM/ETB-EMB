@@ -7,6 +7,7 @@
 #include "config.h"
 #include "job.h"
 #include "ble.h"
+#include "camera_path.h"
 #include "reader.h"
 #include "patterns.h"
 #include "navigation_age.h"
@@ -32,6 +33,41 @@ int main(int argc, char** argv) {
     sides.cancel(); CHECK(sides.outputs(0.41,true)==0);
     CHECK(sides.start(Pattern::Left,1) && sides.outputs(1,true)==1);
     sides.cancel_navigation(); CHECK(sides.outputs(1.02,true)==0);
+    CHECK(camera_path("/dev/video6")=="/dev/video6");
+    CHECK(pattern_pulses(Pattern::Arrived).size()==6);
+    CHECK(pattern_pulses(Pattern::Arrived)[4].seconds>.5);
+    CHECK(pattern_pulses(Pattern::SensorFault).size()==4);
+    PatternPlayback alerts;
+    CHECK(alerts.start(Pattern::Connected,0));
+    CHECK(alerts.start(Pattern::Left,.01));
+    CHECK(alerts.start(Pattern::Danger,.02));
+    CHECK(!alerts.start(Pattern::Lost,.03));
+    ble::Gate status;
+    status.accept("BOOT",1,1);
+    CHECK(status.signal==Pattern::Boot && !status.online(1));
+    status.accept("AUTH",2,2);
+    CHECK(status.signal==Pattern::Connected && status.online(2));
+    status.accept("LEFT",2.1,2.1);
+    status.accept("LOST",2.2,2.2);
+    CHECK(status.signal==Pattern::Lost && !status.take(true,2.2));
+    ble::Gate scan;
+    scan.accept("PING",1,1);
+    scan.accept("LEFT",1.1,1.1);
+    scan.accept("OCR:0a0b0c0d",1.2,1.2);
+    CHECK(scan.scanning(1.3) && scan.take(true,1.3)==Pattern::Left);
+    scan.accept("HIT:ffffffff",1.4,1.4);
+    CHECK(!scan.hit);
+    scan.accept("HIT:0a0b0c0d",1.5,1.5);
+    CHECK(scan.hit && !scan.scanning(1.5));
+    scan.accept("OCR:1234abcd",1.6,1.6);
+    scan.accept("STOP",1.7,1.7);
+    CHECK(!scan.scanning(1.7) && !scan.hit);
+    scan.accept("PING",2,2);
+    scan.accept("OCR:1234abcd",2,2);
+    for(int i=1;i<=60;++i) scan.accept("PING",2+i*0.5,2+i*0.5);
+    CHECK(!scan.scanning(32));
+    scan.accept("OCR:1234abcd",33,33);
+    CHECK(!scan.scanning(33));
     ble::Gate g;
     g.accept("LEFT",1,1.1);
     CHECK(g.take(true,1.1)==Pattern::Left && !g.take(true,1.2));

@@ -109,6 +109,9 @@ int main(int argc, char** argv) {
                 {"straight", Pattern::Straight}, {"prepare-left", Pattern::PrepareLeft},
                 {"left", Pattern::Left}, {"prepare-right", Pattern::PrepareRight},
                 {"right", Pattern::Right}, {"obstacle", Pattern::Obstacle},
+                {"notice",Pattern::Notice}, {"danger",Pattern::Danger}, {"boot",Pattern::Boot},
+                {"connected",Pattern::Connected}, {"lost",Pattern::Lost}, {"accessory",Pattern::AccessoryFault},
+                {"battery",Pattern::BatteryLow}, {"sign",Pattern::OcrSearching}, {"impact",Pattern::Error},
                 {"sensor-fault", Pattern::SensorFault}, {"arrived", Pattern::Arrived}};
             for (const auto& [label, pattern] : patterns) {
                 if (stopping) break;

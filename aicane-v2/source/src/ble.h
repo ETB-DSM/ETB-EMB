@@ -14,12 +14,33 @@ inline std::optional<Pattern> direction(const std::string& cmd) {
     return {};
 }
 struct Gate {
+    std::optional<Pattern> signal;
+    std::string scan;
+    double deadline = 0;
+    bool hit = false;
+    void stop_scan() { scan.clear(); deadline=0; hit=false; }
+    bool scanning(double now) const { return !scan.empty() && online(now) && now < deadline; }
     double seen = -1e9;
     std::optional<Pattern> pending;
-    void reset() { seen = -1e9; pending.reset(); }
+    void reset() { stop_scan(); seen = -1e9; pending.reset(); }
     bool online(double now) const { return now >= seen && now - seen <= 0.65; }
     void accept(const std::string& cmd, double at, double now) {
+        if (cmd=="LOST") { reset(); signal=Pattern::Lost; return; }
         if (cmd=="STOP" || now < at || now-at>0.45 || at<seen) { reset(); return; }
+        if (cmd=="BOOT") { signal=Pattern::Boot; return; }
+        if (cmd=="AUTH") { signal=Pattern::Connected; seen=at; return; }
+        if (cmd=="BATTERY") { signal=Pattern::BatteryLow; return; }
+        if (!online(now) || (!scan.empty() && now>=deadline)) stop_scan();
+        if (cmd.size()==12 && cmd.compare(0,4,"OCR:")==0 &&
+            cmd.find_first_not_of("0123456789abcdef",4)==std::string::npos) {
+            if (online(now)) { scan=cmd.substr(4); deadline=at+30; hit=false; }
+            return;
+        }
+        if (cmd=="OCR_OFF") { stop_scan(); return; }
+        if (cmd.size()==12 && cmd.compare(0,4,"HIT:")==0) {
+            if (scanning(now) && cmd.substr(4)==scan) { stop_scan(); hit=true; }
+            return;
+        }
         if (cmd=="PING") { seen=at; return; }
         pending=direction(cmd);
         if (!pending) { reset(); return; }
@@ -68,7 +89,7 @@ struct Link {
                 cancel=true;
                 if (direction(cmd)) reply("BLOCKED");
             }
-            if(cmd!="PING") LOG_INFO("BLE input=%s",cmd.c_str());
+            if(cmd!="PING" && cmd.find(':')==std::string::npos) LOG_INFO("BLE input=%s",cmd.c_str());
         }
         return cancel || !gate.online(clock_now());
     }
