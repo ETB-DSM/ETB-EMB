@@ -4,7 +4,8 @@ import sys
 import json
 import os
 from binding import Binding, DEFAULT
-from telemetry import Snapshots
+from telemetry import Snapshots, capacity
+from sign_scan import SignScan
 import signal
 import socket
 import struct
@@ -81,7 +82,10 @@ class Control(Properties):
     def __init__(self, bus, session, bluez_owner, binding):
         self.session, self.bluez_owner, self.binding = session, bluez_owner, binding
         self.bus_ref = bus
-        self.snap = Snapshots(gauge=json.loads((BASE/"config.json").read_text()).get("battery_file",""))
+        self.scan = SignScan()
+        cfg = json.loads((BASE/"config.json").read_text())
+        self.scan_enabled = cfg.get("enable_camera", True) and cfg.get("local_ocr", False)
+        self.snap = Snapshots(gauge=cfg.get("battery_file",""))
         self.status = "LOCKED"
         self.pending_until = 0
         flags = ["write","read"]
@@ -94,8 +98,10 @@ class Control(Properties):
     def disconnect(self, peer):
         if peer == self.session.owner:
             self.snap.clear()
+            self.scan.clear()
             self.status = "LOCKED"
             self.session.disconnect(peer)
+            self.session.send("LOST")
 
     def peer(self, options, sender):
         if sender != self.bluez_owner or "device" not in options:
@@ -113,6 +119,7 @@ class Control(Properties):
                 raise Denied("bond") from e
             if self.session.owner is None and self.binding.identity and self.binding.mode == "auto":
                 self.session.resume(peer)
+                self.session.send("AUTH")
                 self.snap.clear()
                 self.status = "READY"
                 print("BLE AUTH OK (bond)")
@@ -122,6 +129,13 @@ class Control(Properties):
     def WriteValue(self, value, options, sender=None):
         peer,address = self.peer(options,sender)
         try:
+            raw = bytes(value)
+            if raw.startswith((b"OCR", b"HIT:")):
+                if self.binding.mode != "paired":
+                    raise ValueError("PAIRED_ONLY")
+                self.scan.command(self.session, peer, raw, int(options.get("offset",0)), self.scan_enabled)
+                print("BLE OCR request accepted",flush=True)
+                return  # preserve direction ACK, rate limit and pending response
             if self.status == "SENT" and bytes(value).strip()!=b"STOP" and self.session.owner:
                 raise ValueError("PENDING")
             result = self.session.write(peer,value,int(options.get("offset",0)))
@@ -134,6 +148,10 @@ class Control(Properties):
                         raise
                     print("BLE ENROLLED")
                 self.snap.clear()
+            if result in ("STOPPED", "READY"):
+                self.scan.clear()
+            if result=="READY":
+                self.session.send("AUTH")
             self.status = result
             self.pending_until = time.monotonic()+1.0
             print("BLE AUTH OK" if result=="READY" else "BLE "+result)
@@ -152,6 +170,9 @@ class Control(Properties):
     def receive(self,reply):
         if not self.session.owner:
             return
+        if reply.startswith(b"O:"):
+            self.scan.incoming(reply)
+            return
         if self.snap.incoming(reply):
             return
         if self.status == "SENT" and reply in (b"PLAY",b"BUSY",b"BLOCKED",b"NO MOTOR"):
@@ -168,9 +189,11 @@ class SnapshotRead(Properties):
     @dbus.service.method(CHAR,in_signature="a{sv}",out_signature="ay",sender_keyword="sender")
     def ReadValue(self,options,sender=None):
         peer,_ = self.ctrl.peer(options,sender)
-        if peer != self.ctrl.session.owner:
+        if peer != self.ctrl.session.owner or time.monotonic() >= self.ctrl.session.until:
             raise Denied("login required")
         try:
+            if self.key == b"O":
+                return dbus.ByteArray(self.ctrl.scan.read(int(options.get("offset",0))))
             return dbus.ByteArray(self.ctrl.snap.read(self.key,int(options.get("offset",0))))
         except ValueError as e:
             raise Denied("restart read") from e
@@ -237,6 +260,7 @@ def main(control_cls, app_cls):
         loop.quit()
     def ready():
         state["ok"] = True
+        send("BOOT")
         print("BLE SERVER READY | AI-Cane | Write and Read", CONTROL, flush=True)
     def registered():
         am.RegisterAdvertisement(ad.path, {}, reply_handler=ready, error_handler=fail)
@@ -244,6 +268,7 @@ def main(control_cls, app_cls):
         if not state["ok"]:
             fail("BlueZ did not respond within 20 seconds")
         return False
+    battery = {"last": -1e9, "low": False}
     def tick():
         if proc.poll() is not None:
             loop.quit()
@@ -251,6 +276,16 @@ def main(control_cls, app_cls):
         try:
             if session.owner and time.monotonic() >= session.until:
                 ctrl.disconnect(session.owner)
+            if ctrl.snap.gauge and time.monotonic()-battery["last"]>=30:
+                battery["last"]=time.monotonic()
+                charge=capacity(ctrl.snap.gauge)
+                if charge is not None:
+                    if charge<=15 and not battery["low"]:
+                        send("BATTERY")
+                        battery["low"]=True
+                    elif charge>=20:
+                        battery["low"]=False
+            ctrl.scan.expire()
             session.tick()
             if ctrl.status=="SENT" and time.monotonic() > ctrl.pending_until:
                 ctrl.status="BLOCKED"

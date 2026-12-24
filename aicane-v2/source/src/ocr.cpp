@@ -247,8 +247,21 @@ OcrResult Ocr::recognize(const cv::Mat& bgr) {
     OcrResult result;
     if (bgr.empty()) return result;
 
-    for (const Quad& quad : impl_->detect(bgr)) {
-        OcrLine line = impl_->read_line(crop(bgr, quad));
+    // Sample a small luminance plane. Apply a bounded linear stretch only
+    // for dim/washed-out, non-flat scenes. One detector pass per frame.
+    cv::Mat thumb, gray, adjusted;
+    cv::resize(bgr,thumb,{96,72},0,0,cv::INTER_AREA);
+    cv::cvtColor(thumb,gray,cv::COLOR_BGR2GRAY);
+    cv::Scalar mean,sd;
+    cv::meanStdDev(gray,mean,sd);
+    if (sd[0]>=6 && sd[0]<38 && (mean[0]<85 || mean[0]>175)) {
+        const double gain=std::min(1.45,38.0/sd[0]);
+        const double offset=std::clamp(128.0-mean[0],-40.0,40.0);
+        bgr.convertTo(adjusted,-1,gain,offset+mean[0]*(1-gain));
+    }
+    const cv::Mat& image=adjusted.empty()?bgr:adjusted;
+    for (const Quad& quad : impl_->detect(image)) {
+        OcrLine line = impl_->read_line(crop(image, quad));
         if (line.text.empty() || line.confidence < cfg::OCR_MIN_CONFIDENCE) continue;
         if (!result.text.empty()) result.text += ' ';
         result.text += line.text;

@@ -75,6 +75,42 @@ inline Risk classify_distance(std::optional<int> cm) {
     return Risk::Safe;
 }
 
+// Escalate immediately. Clear only after three distinct, less hazardous readings.
+struct RangeFilter {
+    Risk state=Risk::Unknown;
+    double previous=-1;
+    int count=0;
+    Risk release=Risk::Safe;
+    Risk update(std::optional<int> cm, double at) {
+        const auto raw=classify_distance(cm);
+        if (raw==Risk::Unknown) { previous=-1; count=0; return state=raw; }
+        if (at<=previous) return state;
+        previous=at;
+        if (raw>=state && state!=Risk::Unknown) {
+            count=0;
+            return state=raw;
+        }
+        if (state==Risk::Unknown && raw!=Risk::Safe) {
+            count=0;
+            return state=raw;
+        }
+        release=count ? std::max(release,raw) : raw;
+        if (++count>=3) { state=release; count=0; }
+        return state;
+    }
+};
+
+struct FaultLatch {
+    double since=-1;
+    bool raised=false;
+    bool update(bool fault,double now,double grace) {
+        if (!fault) { since=-1; raised=false; return false; }
+        if (since<0) since=now;
+        if (!raised && now-since>=grace) { raised=true; return true; }
+        return false;
+    }
+};
+
 inline const char* to_string(Risk risk) {
     static const char* names[] = {"unknown", "safe", "notice", "warning", "danger"};
     return names[static_cast<int>(risk)];
@@ -114,6 +150,11 @@ public:
     void reset() { phase_ = Phase::Idle; since_ = NONE; }
 
     Fall update(const ImuSample& s, double now) {
+        if (last_!=NONE && (now<=last_ || now-last_>0.25)) {
+            if (phase_==Phase::Latched) since_=NONE;
+            else reset();
+        }
+        last_=now;
         const double g = s.magnitude();
         if (!std::isfinite(g) || !std::isfinite(s.pitch()) || !std::isfinite(s.roll())) {
             reset();
@@ -121,7 +162,9 @@ public:
         }
         const bool tilted = std::abs(s.pitch()) >= cfg::TILT_DEG ||
                             std::abs(s.roll()) >= cfg::TILT_DEG;
-        const bool settled = std::abs(g - 1.0) < 0.25;
+        // A single stationary sample during a swing must not complete a drop sequence.
+        const bool settled = std::abs(g - 1.0) < 0.25 &&
+            std::hypot(s.gx,s.gy,s.gz) < 30.0;
         if (phase_ == Phase::Latched) {
             if (settled && !tilted) {
                 if (since_ == NONE) since_ = now;
@@ -153,7 +196,7 @@ private:
     Phase phase_ = Phase::Idle;
     double hold_;
     double since_ = NONE;
-    double event_ = 0;
+    double event_ = 0, last_=NONE;
 };
 
 // ---- GPS ------------------------------------------------------------------

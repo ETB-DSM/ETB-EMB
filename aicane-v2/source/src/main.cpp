@@ -1,6 +1,7 @@
 // Pi 3 runtime: only the main thread owns the motor. Device reads,
 // network and OCR have independent jobs. Sensor age gates all navigation.
 #include <atomic>
+#include <string_view>
 #include <csignal>
 #include <filesystem>
 #include <memory>
@@ -51,7 +52,7 @@ struct Sample {
     double lidar_at = 0, imu_at = 0, gps_at = 0;
 };
 struct NavReply { Instruction instruction; double requested_at; };
-struct OcrReply { bool matched; std::string destination; std::string text{}; double confidence=0; double captured=0; };
+struct OcrReply { bool matched; std::string destination; std::string text{}; double confidence=0; double captured=0; std::string scan{}; bool failed=false; };
 
 OcrReply check_sign(Camera& camera, std::unique_ptr<Ocr>& ocr, Api& api, const json& destination) {
     const std::string identity = destination.dump();
@@ -104,11 +105,17 @@ void run(int channel) {
     std::optional<Location> pending_sos_location;
     int sos_attempts = 0;
     double last_sos_event = -1e9, last_log = -1e9, last_fault_warning = -1e9;
+    std::string last_scan;
     double next_camera_probe = 0;
     last_fault_warning = monotonic_now() - 9;
     double impact_at = -1e9;
     Risk previous_risk = Risk::Unknown;
     bool risk_initialized = false;
+    RangeFilter ranges;
+    FaultLatch imu_fault, gps_fault, camera_fault;
+    bool camera_failed=false;
+    std::optional<Pattern> feedback;
+    double until=0;
     const bool network_enabled = !ble_mode && !cfg::SERVER_BASE_URL.empty() && !cfg::DEVICE_ID.empty();
     const bool nav_enabled = network_enabled && !cfg::NAVIGATION_SESSION_ID.empty();
     const bool status_enabled = network_enabled && !cfg::BATTERY_FILE.empty();
@@ -121,7 +128,7 @@ void run(int channel) {
         LOG_WARN("status upload disabled: backend requires battery; configure a real gauge file or update server schema");
 
     // Destroy futures before the devices they reference.
-    LOG_INFO("local OCR=%s", cfg::LOCAL_OCR ? "on" : "off");
+    LOG_INFO("local OCR=%s", cfg::LOCAL_OCR && cfg::ENABLE_CAMERA ? "on-demand (paired BLE)" : "off");
     Job<std::optional<json>> destination_job;
     Job<NavReply> navigation_job;
     Job<OcrReply> ocr_job;
@@ -174,7 +181,7 @@ void run(int channel) {
         const double now = monotonic_now();
         const bool lidar_ok = sample.lidar && sample.lidar->valid() && now - sample.lidar_at <= 0.5;
         const bool gps_ok = sample.location && now - sample.gps_at <= cfg::GPS_STALE;
-        const Risk risk = classify_distance(lidar_ok ? std::optional<int>(sample.lidar->distance_cm) : std::nullopt);
+        const Risk risk = ranges.update(lidar_ok ? std::optional<int>(sample.lidar->distance_cm) : std::nullopt, sample.lidar_at);
         if (risk != previous_risk || !risk_initialized) {
             if (vibration) {
                 try { vibration->off(); }
@@ -193,7 +200,8 @@ void run(int channel) {
                 vibrate(Pattern::SensorFault);
                 last_fault_warning = now;
             }
-        } else if (risk == Risk::Danger || risk == Risk::Warning) vibrate(Pattern::Obstacle);
+        } else if (risk == Risk::Danger) vibrate(Pattern::Danger);
+        else if (risk == Risk::Warning) vibrate(Pattern::Obstacle);
         else if (risk == Risk::Notice) vibrate(Pattern::Notice);
         if (new_fall_event) {
             impact_at = link.clock_now();
@@ -207,16 +215,38 @@ void run(int channel) {
 
         if (ble_mode) {
             const bool cancel = link.poll();
+            if (link.gate.signal) {
+                feedback=link.gate.signal;
+                until=now+2;
+                link.gate.signal.reset();
+            }
             if (cancel && vibration) {
                 try { vibration->cancel_navigation(); }
                 catch (const std::exception& e) { LOG_ERROR("motor disabled: %s", e.what()); vibration.reset(); }
             }
+            if (!link.gate.scanning(link.clock_now())) link.gate.scan.clear();
+            if (last_scan != link.gate.scan) {
+                last_scan = link.gate.scan;
+                camera_failed=false;
+                next_camera_probe = 0;
+                frame_at = -1e9;
+                LOG_INFO("OCR window %s", last_scan.empty() ? "closed" : "open");
+            }
+            if (link.gate.hit) {
+                link.gate.hit=false;
+                feedback.reset();
+                const bool allowed=lidar_ok && risk==Risk::Safe && !new_fall_event &&
+                    !link.gate.pending && vibration && !vibration->blocks_direction() && link.gate.online(link.clock_now());
+                if (allowed) vibrate(Pattern::Arrived);
+                LOG_INFO("OCR sign candidate cue=%s", allowed && vibration ? "requested" : "suppressed");
+            }
             const bool received = link.gate.pending.has_value();
             const auto cue = link.gate.take(lidar_ok && risk == Risk::Safe, link.clock_now());
             if (received) {
+                feedback.reset();
                 const char* result = !cue ? "BLOCKED" : !vibration ? "NO MOTOR" :
-                    vibration->busy() ? "BUSY" : "PLAY";
-                if (cue && vibration && !vibration->busy()) {
+                    vibration->blocks_direction() ? "BUSY" : "PLAY";
+                if (cue && vibration && !vibration->blocks_direction()) {
                     vibrate(*cue);
                     if (!vibration) result = "NO MOTOR";
                 }
@@ -225,6 +255,20 @@ void run(int channel) {
             }
         }
         if (now - sample.imu_at > 0.5) fall_detector.reset();
+        const bool imu_alert=imu_fault.update(cfg::ENABLE_IMU && (!sample.imu || now-sample.imu_at>.5),now,3);
+        const std::string_view gps_mode(gps_state);
+        const bool gps_alert=gps_fault.update(cfg::ENABLE_GPS && (now-gps_seen>1 ||
+            gps_mode=="offline" || gps_mode=="no-bytes" || gps_mode=="UART/no-report"),now,10);
+        const bool cam_alert=camera_fault.update(camera_failed && !last_scan.empty(),now,0);
+        if (imu_alert || gps_alert || cam_alert) {
+            LOG_WARN("sensor fault event imu=%d gps_uart=%d camera_ocr=%d",imu_alert,gps_alert,cam_alert);
+            if (!feedback) { feedback=Pattern::AccessoryFault; until=now+2; }
+        }
+        if (feedback && now>=until) feedback.reset();
+        if (feedback && risk==Risk::Safe && vibration && !vibration->busy()) {
+            vibrate(*feedback);
+            feedback.reset();
+        }
         if (now - last_log >= cfg::LOG_INTERVAL) {
             const bool imu_ok = sample.imu && now - sample.imu_at <= 0.5;
             const auto range = !cfg::ENABLE_LIDAR ? std::string("off") :
@@ -235,15 +279,17 @@ void run(int channel) {
                 !cfg::ENABLE_IMU ? "off" : imu_ok ? "data" : "no-data",
                 !cfg::ENABLE_GPS ? "off" : now - gps_seen > 1 ? "offline" : gps_ok ? "fix" :
                 now - sample.gps_at > cfg::GPS_STALE && std::string(gps_state) == "fix" ? "stale" : gps_state,
-                !cfg::ENABLE_CAMERA ? "off" : now - frame_at.load() < 15 ? "frame" : "waiting/error",
+                !cfg::ENABLE_CAMERA || !cfg::LOCAL_OCR ? "off" : last_scan.empty() ? "standby" : !camera_failed && now - frame_at.load() < 15 ? "frame" : "waiting/error",
                 !cfg::ENABLE_VIBRATION ? "off" : vibration ? (vibration->busy() ? "pattern" : "ready") : "offline",
-                arrived ? "yes" : "no");
+                ble_mode ? "app" : arrived ? "yes" : "no");
             if (ble_mode) {
                 const char* gps_label = !cfg::ENABLE_GPS ? "off" : now-gps_seen>1 ? "offline" :
                     gps_ok ? "fix" : std::string(gps_state)=="fix" ? "stale" : gps_state;
                 const json status = {{"cm",lidar_ok ? json(sample.lidar->distance_cm) : json(nullptr)},
                     {"risk",to_string(risk)}, {"imu",imu_ok}, {"gps",gps_label},
-                    {"camera",now-frame_at.load()<15}, {"motor",bool(vibration)},
+                    {"camera",!last_scan.empty() && !camera_failed && now-frame_at.load()<15},
+                    {"cameraState", !cfg::ENABLE_CAMERA || !cfg::LOCAL_OCR ? "off" : last_scan.empty() ? "standby" :
+                        camera_failed ? "error" : now-frame_at.load()<15 ? "frame" : "waiting"}, {"motor",bool(vibration)},
                     {"caneImpact",link.clock_now()-impact_at<5}, {"impactAt",impact_at}, {"at",link.clock_now()}};
                 link.reply(("S:"+status.dump()).c_str());
             }
@@ -280,9 +326,12 @@ void run(int channel) {
             }
         }
         if (const auto result = ocr_job.take()) {
-            if (ble_mode && result->captured > 0 && link.gate.online(link.clock_now())) {
+            if (ble_mode && result->scan==link.gate.scan && link.gate.scanning(link.clock_now())) {
+                camera_failed=result->failed;
+                frame_at=camera_failed ? -1e9 : monotonic_now();
                 const json event = {{"at",result->captured},{"text",result->text.substr(0,512)},
-                    {"confidence",result->confidence}};
+                    {"confidence",result->confidence},{"id",result->scan},{"error",result->failed},
+                    {"truncated",result->text.size()>512}};
                 link.reply(("O:"+event.dump(-1,' ',false,json::error_handler_t::ignore)).c_str());
             }
             if (result->matched && destination && result->destination == destination->dump() &&
@@ -294,7 +343,35 @@ void run(int channel) {
         }
         const bool verify = !arrived && destination && gps_ok && lidar_ok && risk == Risk::Safe &&
             is_near_destination(*sample.location, *destination);
-        if (cfg::ENABLE_CAMERA && (verify || now >= next_camera_probe)) {
+        if (ble_mode && cfg::ENABLE_CAMERA && cfg::LOCAL_OCR &&
+            link.gate.scanning(link.clock_now()) && now >= next_camera_probe) {
+            // One fresh stream per shot. No camera buffers survive across requests.
+            const auto id=link.gate.scan;
+            if (ocr_job.run_every(cfg::OCR_CHECK_INTERVAL, [&, id] {
+                OcrReply r{false, ""};
+                r.scan=id;
+                try {
+                    const auto frame=[] {
+                        Camera shot;
+                        shot.set_stop_flag(&stop_requested);
+                        return shot.read_fresh();
+                    }();
+                    if (frame.empty()) throw std::runtime_error("empty camera frame");
+                    r.captured=link.clock_now();
+                    if (!ocr) ocr = std::make_unique<Ocr>();
+                    const auto result=ocr->recognize(frame);
+                    r.text=result.text;
+                    r.confidence=result.confidence;
+                    LOG_INFO("OCR scan confidence=%.2f bytes=%zu",r.confidence,r.text.size());
+                } catch (const std::exception& e) {
+                    r.captured=link.clock_now();
+                    r.failed=true;
+                    LOG_WARN("OCR capture or inference failed: %s",e.what());
+                }
+                return r;
+            })) next_camera_probe=now+4;
+        }
+        if (!ble_mode && cfg::ENABLE_CAMERA && (verify || now >= next_camera_probe)) {
             const auto target = verify ? destination : std::optional<json>{};
             if (ocr_job.run_every(cfg::OCR_CHECK_INTERVAL, [&, target] {
                 try {

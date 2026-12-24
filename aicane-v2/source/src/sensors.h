@@ -22,6 +22,7 @@
 
 #include <opencv2/imgproc.hpp>
 #include "jpeg_frame.h"
+#include "camera_path.h"
 
 #include "config.h"
 #include "logic.h"
@@ -227,7 +228,7 @@ public:
                 break;
             }
             if (!accepted) throw std::runtime_error("camera offers no requested MJPEG/YUYV format");
-            LOG_INFO("camera format=%s size=%dx%d", format_ == V4L2_PIX_FMT_MJPEG ? "MJPEG" : "YUYV",
+            LOG_INFO("camera node=%s format=%s size=%dx%d", path_.c_str(), format_ == V4L2_PIX_FMT_MJPEG ? "MJPEG" : "YUYV",
                      width_, height_);
             apply_control(V4L2_CID_EXPOSURE_AUTO, cfg::CAMERA_EXPOSURE_MODE);
             apply_control(V4L2_CID_EXPOSURE_ABSOLUTE, cfg::CAMERA_EXPOSURE);
@@ -344,7 +345,8 @@ private:
         count_ = 0;
     }
     struct Map { void* start; size_t length; };
-    Fd fd_{cfg::CAMERA_DEVICE, O_RDWR | O_NONBLOCK};
+    std::string path_=camera_path(cfg::CAMERA_DEVICE);
+    Fd fd_{path_, O_RDWR | O_NONBLOCK};
     Map maps_[2]{};
     int count_ = 0, width_ = 0, height_ = 0;
     uint32_t stride_ = 0, format_ = 0;
